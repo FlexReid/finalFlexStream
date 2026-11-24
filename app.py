@@ -216,6 +216,10 @@ def get_episodes():
 
 TOKEN_SOURCE_HINT = "generate.php"
 
+# Any request whose URL contains this gets its response body printed to debug.
+LOG_RESPONSE_URL_HINT = "/pl/"
+LOG_RESPONSE_MAX_CHARS = 5000  # set to None to print the whole body
+
 # Scripts the page tries to load that we want to prevent from ever
 # executing — the same effect as manually right-clicking a request in
 # Chrome DevTools' Network tab and choosing "Block request URL". Matched
@@ -224,10 +228,32 @@ TOKEN_SOURCE_HINT = "generate.php"
 # something unrelated.
 BLOCKED_SCRIPT_PATTERNS = ["sbx.js", "disable-devtool.js", "t_.js"]
 
-# How long to wait after seeing a candidate .m3u8 request before trusting
-# it, in case a newer one supersedes it shortly after (some sources issue
-# a decoy/probe manifest request before the real one).
-DEBOUNCE_SECONDS = 1.2
+# The master playlist body the browser received from its first /pl/ response,
+# keyed by that request's URL (which is what gets handed back to the client).
+# /proxy_playlist and the download job serve/parse this body directly instead
+# of re-fetching the master, then fetch the per-resolution playlists it lists.
+_master_bodies = {}
+_master_bodies_lock = threading.Lock()
+MASTER_BODY_TTL_SECONDS = 60 * 60
+
+def remember_master_body(url: str, body: str):
+    if not url or not body:
+        return
+    with _master_bodies_lock:
+        _master_bodies[url] = {"body": body, "ts": time.time()}
+        if len(_master_bodies) > 100:
+            oldest_key = min(_master_bodies, key=lambda k: _master_bodies[k]["ts"])
+            del _master_bodies[oldest_key]
+
+def get_master_body(url: str):
+    with _master_bodies_lock:
+        entry = _master_bodies.get(url)
+        if not entry:
+            return None
+        if time.time() - entry["ts"] > MASTER_BODY_TTL_SECONDS:
+            del _master_bodies[url]
+            return None
+        return entry["body"]
 
 
 def _extract_token_from_text(text):
@@ -259,15 +285,16 @@ def _headers_from_cdp_request(header_dict):
 
 def capture_first_m3u8(page_url: str, retries=3):
     """Loads page_url (the vsrc embed URL) directly in the browser and
-    captures the master .m3u8 URL along with the Origin/Referer/token
-    harvested from the generate.php request/response.
+    captures the FIRST request whose URL contains "/pl/" together with its
+    response body (the master playlist listing the per-resolution /pl/ URLs).
+    The body is stored via remember_master_body() under the returned URL.
 
-    Returns (m3u8_url, headers) where headers is {"Origin":..., "Referer":...}
-    (falls back to a same-origin guess if generate.php was never observed),
-    or (None, None) if nothing could be captured.
+    Returns (pl_url, headers) where headers is {"Origin":..., "Referer":...}
+    (taken from the generate.php request if seen, else from the /pl/ request
+    itself, else a same-origin guess), or (None, None) if nothing was captured.
     """
     def attempt():
-        result = {"url": None, "headers": {}, "token": None}
+        result = {"url": None, "headers": {}, "pl_headers": {}, "token": None, "body": None}
         lock = threading.Lock()
         done = threading.Event()
         chrome_failed = threading.Event()
@@ -454,9 +481,9 @@ def capture_first_m3u8(page_url: str, retries=3):
                 click_play_chrome(driver)
 
                 deadline = time.time() + 120
-                candidate_url = None
-                candidate_time = None
+                first_pl = None  # {"request_id", "url", "headers"} of the first /pl/ request seen
                 seen_response_ids = set()
+                pending_pl_responses = {}  # requestId -> {"url", "status", "mime"}, waiting for loadingFinished
                 seen_request_urls = set()  # dedupes the diagnostic per-request log line, not capture logic
                 known_handles = set(driver.window_handles)
 
@@ -511,22 +538,29 @@ def capture_first_m3u8(page_url: str, retries=3):
                                             with lock:
                                                 result["headers"] = hdrs
                                             debug(f"[Chrome] generate.php request headers captured: {hdrs}")
-                                    if "master" in url:
-                                        if url != candidate_url:
-                                            candidate_url = url
-                                            candidate_time = time.time()
-                                            debug(f"[Chrome] Candidate m3u8: {url} (doc={doc_url}, win={handle[-6:]})")
-                                        # else: the same URL being requested again (e.g. the
-                                        # player periodically re-polling/refreshing the master
-                                        # manifest) — not a newer URL superseding this one, so
-                                        # don't reset the debounce timer. Resetting it here was
-                                        # exactly why capture never settled: once playback
-                                        # started polling the manifest, a new "reset" arrived
-                                        # faster than DEBOUNCE_SECONDS could ever elapse.
+                                    if first_pl is None and LOG_RESPONSE_URL_HINT in url:
+                                        first_pl = {
+                                            "request_id": msg["params"]["requestId"],
+                                            "url": url,
+                                            "headers": _headers_from_cdp_request(req.get("headers", {})),
+                                        }
+                                        debug(f"[Chrome] First /pl/ request: {url} (doc={doc_url}, win={handle[-6:]})")
                                 elif method == "Network.responseReceived":
                                     resp = msg["params"]["response"]
-                                    if TOKEN_SOURCE_HINT in resp.get("url", ""):
-                                        request_id = msg["params"]["requestId"]
+                                    resp_url = resp.get("url", "")
+                                    request_id = msg["params"]["requestId"]
+
+                                    # Remember /pl/ responses; the body is read once
+                                    # Network.loadingFinished fires for the same request,
+                                    # since the body usually isn't fully available yet here.
+                                    if LOG_RESPONSE_URL_HINT in resp_url:
+                                        pending_pl_responses[request_id] = {
+                                            "url": resp_url,
+                                            "status": resp.get("status"),
+                                            "mime": resp.get("mimeType"),
+                                        }
+
+                                    if TOKEN_SOURCE_HINT in resp_url:
                                         if request_id not in seen_response_ids:
                                             seen_response_ids.add(request_id)
                                             try:
@@ -538,16 +572,37 @@ def capture_first_m3u8(page_url: str, retries=3):
                                                     debug("[Chrome] Extracted token from generate.php response")
                                             except Exception as body_err:
                                                 debug(f"[Chrome] Could not read generate.php response body: {body_err}")
+                                elif method == "Network.loadingFinished":
+                                    request_id = msg["params"]["requestId"]
+                                    info = pending_pl_responses.pop(request_id, None)
+                                    if info:
+                                        try:
+                                            body = driver.execute_cdp_cmd("Network.getResponseBody", {"requestId": request_id})
+                                            raw_text = body.get("body", "")
+                                            is_b64 = bool(body.get("base64Encoded"))
+                                            text = raw_text
+                                            if is_b64:
+                                                text = f"<base64, {len(raw_text)} chars> " + raw_text[:200]
+                                            elif LOG_RESPONSE_MAX_CHARS and len(raw_text) > LOG_RESPONSE_MAX_CHARS:
+                                                text = raw_text[:LOG_RESPONSE_MAX_CHARS] + f"... [truncated, {len(raw_text)} chars total]"
+                                            debug(f"[Chrome][/pl/ RESPONSE] status={info['status']} mime={info['mime']} url={info['url']}\n{text}")
+
+                                            if first_pl and first_pl["request_id"] == request_id:
+                                                if not is_b64 and raw_text.lstrip().startswith("#EXTM3U"):
+                                                    with lock:
+                                                        result["url"] = first_pl["url"]
+                                                        result["body"] = raw_text
+                                                        result["pl_headers"] = first_pl["headers"]
+                                                    debug(f"[Chrome] Captured first /pl/ playlist ({len(raw_text)} chars): {first_pl['url']}")
+                                                    done.set()
+                                                    return
+                                                debug(f"[Chrome] First /pl/ response was not a playlist (status={info['status']}); waiting for the next /pl/ request")
+                                                first_pl = None
+                                        except Exception as body_err:
+                                            debug(f"[Chrome][/pl/ RESPONSE] could not read body for {info['url']}: {body_err}")
                             except Exception:
                                 continue
 
-                    if candidate_url and (time.time() - candidate_time) >= DEBOUNCE_SECONDS:
-                        with lock:
-                            if not result["url"]:
-                                result["url"] = candidate_url
-                                debug(f"[Chrome] Captured m3u8 (settled after debounce): {candidate_url}")
-                        done.set()
-                        return
                     time.sleep(0.3)
             except Exception as e:
                 debug(f"[Chrome] Error: {e}")
@@ -565,22 +620,23 @@ def capture_first_m3u8(page_url: str, retries=3):
         chrome_worker()
 
         if chrome_failed.is_set() and not result["url"]:
-            return None, {}, None
+            return None, {}, None, None
 
-        return result["url"], result["headers"], result["token"]
+        # generate.php's headers stay preferred (as before); the headers the
+        # browser sent on the /pl/ request itself are the fallback.
+        return result["url"], (result["headers"] or result["pl_headers"]), result["token"], result["body"]
 
     for attempt_num in range(1, retries + 1):
         debug(f"[capture] Attempt {attempt_num}/{retries}")
-        url, headers, token = attempt()
+        url, headers, token, body = attempt()
         if url:
-            # Prefer the token read directly from generate.php's response
-            # body over whatever (if anything) already sits on the
-            # captured URL's own query string.
+            # The /pl/ URL is used exactly as the browser requested it. The
+            # generate.php token is no longer appended: the variant URLs inside
+            # the captured playlist are what the browser itself used, and adding
+            # a token it never sent could invalidate them.
             if token:
-                parts = urlparse(url)
-                qs = parse_qs(parts.query)
-                qs["token"] = [token]
-                url = urlunparse(parts._replace(query=urlencode(qs, doseq=True)))
+                debug("generate.php token was seen but is not appended to the /pl/ URL")
+            remember_master_body(url, body)
             page_origin = _origin_from_url(page_url)
             resolved_headers = {
                 "Origin": headers.get("Origin") or page_origin,
@@ -812,10 +868,13 @@ def rewrite_playlist(original_playlist_url: str, playlist_text: str):
     lines = playlist_text.splitlines()
     new_lines = []
     seq = 0
+    expect_playlist = False  # True right after an #EXT-X-STREAM-INF tag: the next URI is a variant playlist
     master_token = parse_qs(urlparse(original_playlist_url).query).get("token", [None])[0]
     for line in lines:
         line_stripped = line.strip()
         if not line_stripped or line_stripped.startswith('#'):
+            if line_stripped.startswith('#EXT-X-STREAM-INF'):
+                expect_playlist = True
             new_lines.append(line)
             continue
         abs_url = urljoin(original_playlist_url, line_stripped)
@@ -825,11 +884,12 @@ def rewrite_playlist(original_playlist_url: str, playlist_text: str):
             if "token" not in qs:
                 qs["token"] = [master_token]
                 abs_url = urlunparse(parts._replace(query=urlencode(qs, doseq=True)))
-        if ".m3u8" in abs_url:
+        if expect_playlist or ".m3u8" in abs_url:
             proxied = f"/proxy_playlist?url={quote_plus(abs_url)}"
         else:
             proxied = f"/segment?u={quote_plus(abs_url)}&i={seq}"
             seq += 1
+        expect_playlist = False
         new_lines.append(proxied)
     return "\n".join(new_lines)
 
@@ -844,6 +904,11 @@ def proxy_playlist():
     url = request.args.get("url")
     if not url:
         return "Missing url param", 400
+    master_body = get_master_body(url)
+    if master_body:
+        # The master playlist exactly as the browser received it from the first
+        # /pl/ response; only the variant playlists it lists get fetched upstream.
+        return Response(rewrite_playlist(url, master_body), mimetype="application/vnd.apple.mpegurl")
     now = time.time()
     cached = _playlist_cache.get(url)
     if cached and now - cached['ts'] < CACHE_TTL:
@@ -1061,10 +1126,11 @@ def _run_download_job(job_id: str, url: str, title: str, dl_headers: dict, quali
     ts_path = mp4_path = None
     try:
         # resolve variant
-        pl_bytes = fetch_bytes_retry(url, headers=dl_headers)
+        cached_master = get_master_body(url)
+        pl_bytes = cached_master.encode("utf-8") if cached_master else fetch_bytes_retry(url, headers=dl_headers)
         pl_text  = pl_bytes.decode("utf-8", errors="ignore")
 
-        variants = re.findall(r'(#EXT-X-STREAM-INF:[^\n]+\n)([^\n]+\.m3u8[^\n]*)', pl_text)
+        variants = re.findall(r'(#EXT-X-STREAM-INF:[^\n]+\n)([^\n#][^\n]*)', pl_text)
         variant_url = url
         if variants:
             def _height(v):
