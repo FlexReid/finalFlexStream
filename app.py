@@ -217,7 +217,7 @@ def get_episodes():
 TOKEN_SOURCE_HINT = "generate.php"
 
 # Any request whose URL contains this gets its response body printed to debug.
-LOG_RESPONSE_URL_HINT = "/pl/"
+LOG_RESPONSE_URL_HINT = "/plp/"
 LOG_RESPONSE_MAX_CHARS = 5000  # set to None to print the whole body
 
 # Scripts the page tries to load that we want to prevent from ever
