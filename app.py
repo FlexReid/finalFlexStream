@@ -674,44 +674,29 @@ def get_best_variant(m3u8_url: str) -> str:
     return final_url
 
 def find_mpeg_ts_start(data: bytes, min_consecutive_packets_check: int = 5):
+    """Offset of the first genuine MPEG-TS packet in `data`, or None.
+    Some CDNs prepend a decoy JPEG (100+ KB), so search the WHOLE buffer."""
     n = len(data)
-    max_scan = min(4096, n)
-    for idx in range(max_scan):
-        if data[idx] != 0x47:
-            continue
-        good = True
-        for k in range(1, min_consecutive_packets_check + 1):
-            pos = idx + k * 188
-            if pos >= n or data[pos] != 0x47:
-                good = False
-                break
-        if good:
+    need = min_consecutive_packets_check
+    idx = data.find(b'\x47')
+    while idx != -1:
+        if idx + need * 188 < n and all(data[idx + k * 188] == 0x47 for k in range(1, need + 1)):
             return idx
+        idx = data.find(b'\x47', idx + 1)
     return None
 
+
 def extract_ts_packets(data: bytes) -> bytes:
+    """Strip any non-TS prefix and return the clean 188-aligned stream.
+    Returns b'' if no TS is found, so the caller's raw pass-through applies."""
     start = find_mpeg_ts_start(data)
     if start is None:
-        try:
-            fallback = data.index(b'\x47')
-            out = bytearray()
-            i = fallback
-            while i + 188 <= len(data):
-                out.extend(data[i:i + 188])
-                i += 188
-            return bytes(out)
-        except ValueError:
-            return b''
-    out = bytearray()
-    i = start
+        return b''
     n = len(data)
-    while i + 188 <= n:
-        packet = data[i:i + 188]
-        if packet[0] != 0x47:
-            break
-        out.extend(packet)
-        i += 188
-    return bytes(out)
+    end = start
+    while end + 188 <= n and data[end] == 0x47:
+        end += 188
+    return data[start:end]
 
 def fetch_bytes(url):
     r = requests.get(url, headers=get_headers(), timeout=REQUEST_TIMEOUT)
