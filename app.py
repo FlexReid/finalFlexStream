@@ -1344,9 +1344,18 @@ def autocomplete():
 @app.route("/seasons")
 def seasons():
     title = request.args.get("title", "").strip()
+    year = request.args.get("year", "").strip()
     if not title:
         return jsonify([])
     results = search_tmdb(title)
+    if year:
+        # Same year filtering /get_m3u8 does, so "Title (2021)" resolves to the same entry in both places
+        filtered = [
+            r for r in results
+            if ((r.get("release_date") if r.get("media_type") == "movie" else r.get("first_air_date")) or "")[:4] == year
+        ]
+        if filtered:
+            results = filtered
     best = get_best_match(title, results)
     if not best or best.get("media_type") != "tv":
         return jsonify([])
@@ -1367,6 +1376,21 @@ def episodes():
     except ValueError:
         return jsonify([])
     return jsonify(get_released_episodes(tmdb_id, season_number))
+
+@app.route("/next_episode")
+def next_episode():
+    """The next released episode after the given one (rolling into the next
+    season). Used to continue a show once the last-watched episode was finished."""
+    try:
+        tmdb_id = int(request.args.get("tmdb_id", ""))
+        season = int(request.args.get("season", ""))
+        episode = int(request.args.get("episode", ""))
+    except ValueError:
+        return jsonify({"status": "invalid"}), 400
+    nxt = _next_episode_for(tmdb_id, season, episode)
+    if not nxt:
+        return jsonify({"status": "none"})
+    return jsonify({"status": "done", "season": nxt[0], "episode": nxt[1]})
 
 @app.route("/get_m3u8")
 def get_m3u8():
@@ -1401,6 +1425,14 @@ def get_m3u8():
 
     tmdb_id = best["id"]
     type_ = best.get("media_type", "movie").lower()
+
+    if type_ == "tv" and not (season and episode):
+        # A show needs a season + episode. Without them the movie embed URL
+        # further down gets built for a TV imdb id, which never resolves and
+        # just hangs. The page resolves "which episode" before calling this;
+        # failing fast here keeps any other caller from hanging too.
+        debug(f"[get_m3u8] '{title}' is a TV show but no season/episode was given")
+        return "", 400
 
     if type_ == "movie":
         external_url = f"https://api.themoviedb.org/3/movie/{tmdb_id}/external_ids?api_key={TMDB_API_KEY}"
@@ -2607,7 +2639,145 @@ function attachStream(m3u8, resumeAt, onReady, onFail){
     }
 }
 
+// ── Continue watching ────────────────────────────────────────────────────
+// Remembers, per show, the season/episode (and position) the viewer was last
+// up to. Typing only a show's title and pressing Load & Play then resumes
+// there (or starts S1E1 the first time) instead of treating the name as a movie.
+const PROGRESS_KEY = 'flexstream_progress';
+const FINISHED_REMAINING_SECONDS = 120;   // this close to the end counts as finished -> continue with the next episode
+let progressReady = false;                // true once the currently loaded episode's media has actually loaded
+let lastProgressSave = 0;
+
+function getProgressMap(){
+    try{ const r=localStorage.getItem(PROGRESS_KEY); const o=r?JSON.parse(r):{}; return (o && typeof o==='object')?o:{}; }
+    catch(e){ return {}; }
+}
+function getProgress(tmdbId){ return getProgressMap()[String(tmdbId)] || null; }
+
+function writeProgress(time, duration){
+    if(!loadedTmdbId || !loadedSeasonNum || !loadedEpisodeNum) return;
+    try{
+        const map = getProgressMap();
+        map[String(loadedTmdbId)] = {
+            season: loadedSeasonNum, episode: loadedEpisodeNum,
+            time: Math.floor(time) || 0, duration: Math.floor(duration) || 0, ts: Date.now()
+        };
+        const keys = Object.keys(map);
+        if(keys.length > 60){
+            keys.sort(function(a,b){ return map[a].ts - map[b].ts; }).slice(0, keys.length - 60).forEach(function(k){ delete map[k]; });
+        }
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+    }catch(e){}
+}
+
+function saveProgress(force){
+    if(!progressReady) return;   // an episode is still loading: video.currentTime may belong to the previous one
+    const now = Date.now();
+    if(!force && now - lastProgressSave < 5000) return;
+    lastProgressSave = now;
+    const t = video.currentTime || 0;
+    const d = isFinite(video.duration) ? video.duration : 0;
+    // A reload/recovery can briefly report ~0; don't let that wipe a real saved position for the same episode
+    const prev = getProgress(loadedTmdbId);
+    if(prev && prev.season === loadedSeasonNum && prev.episode === loadedEpisodeNum && t < 5 && prev.time > 30) return;
+    writeProgress(t, d);
+}
+
+video.addEventListener('loadedmetadata', function(){ progressReady = true; });
+video.addEventListener('timeupdate', function(){ saveProgress(false); });
+video.addEventListener('pause', function(){ saveProgress(true); });
+video.addEventListener('ended', function(){ saveProgress(true); });
+document.addEventListener('visibilitychange', function(){ if(document.visibilityState === 'hidden') saveProgress(true); });
+window.addEventListener('pagehide', function(){ saveProgress(true); });
+
+// Works out which episode to play when only a title (or a title + season) was given.
+// Resolves to {tmdbId, seasons, season, episode, time}, or null when the title
+// isn't a TV show (a movie, or nothing found) so the normal movie flow runs.
+function resolveShowTarget(title, year, chosenSeason){
+    let url = '/seasons?title=' + encodeURIComponent(title);
+    if(year) url += '&year=' + encodeURIComponent(year);
+    return fetch(url).then(function(r){ return r.json(); }).then(function(data){
+        if(!data || !data.tmdb_id || !Array.isArray(data.seasons) || !data.seasons.length) return null;
+        const id = data.tmdb_id, seasons = data.seasons;
+        const wanted = chosenSeason ? parseInt(chosenSeason, 10) : null;
+        const saved = getProgress(id);
+
+        function result(season, episode, time){
+            return { tmdbId: id, seasons: seasons, season: season, episode: episode, time: time || 0 };
+        }
+
+        // First released episode of the season at startIdx. With walk=true it moves on
+        // to later seasons if that one has nothing released yet.
+        function firstFrom(startIdx, walk){
+            if(startIdx >= seasons.length) return Promise.resolve(null);
+            const sn = seasons[startIdx].season_number;
+            return fetch('/episodes?tmdb_id=' + id + '&season_number=' + sn).then(function(r){ return r.json(); }).then(function(eps){
+                if(Array.isArray(eps) && eps.length){
+                    return result(sn, Math.min.apply(null, eps.map(function(e){ return e.episode_number; })), 0);
+                }
+                return walk ? firstFrom(startIdx + 1, true) : null;
+            });
+        }
+
+        if(saved && (!wanted || saved.season === wanted)){
+            const finished = saved.duration > 0 && (saved.duration - saved.time) <= FINISHED_REMAINING_SECONDS;
+            if(!finished) return result(saved.season, saved.episode, Math.max(0, saved.time - 5));
+            // Last-watched episode was (nearly) finished: continue with the next one
+            return fetch('/next_episode?tmdb_id=' + id + '&season=' + saved.season + '&episode=' + saved.episode)
+                .then(function(r){ return r.json(); })
+                .then(function(n){
+                    if(n && n.status === 'done' && (!wanted || n.season === wanted)) return result(n.season, n.episode, 0);
+                    return result(saved.season, saved.episode, 0);   // nothing newer: start that episode over
+                })
+                .catch(function(){ return result(saved.season, saved.episode, 0); });
+        }
+        const startIdx = wanted ? seasons.findIndex(function(s){ return s.season_number === wanted; }) : 0;
+        if(startIdx < 0) return null;
+        return firstFrom(startIdx, !wanted);
+    });
+}
+
+// Fills the season + episode dropdowns to match a target from resolveShowTarget.
+function applyShowTarget(t){
+    selectedTmdbId = t.tmdbId;
+    seasonSelect.innerHTML = '<option value="">Season</option>';
+    t.seasons.forEach(function(s){
+        const o = document.createElement('option'); o.value = s.season_number; o.textContent = s.name; seasonSelect.appendChild(o);
+    });
+    seasonSelect.value = String(t.season);
+    return fetch('/episodes?tmdb_id=' + t.tmdbId + '&season_number=' + t.season).then(function(r){ return r.json(); }).then(function(eps){
+        episodeSelect.innerHTML = '<option value="">Episode</option>';
+        const today = new Date();
+        (Array.isArray(eps) ? eps : []).forEach(function(ep){
+            if(!ep.air_date || new Date(ep.air_date) > today) return;
+            const o = document.createElement('option'); o.value = ep.episode_number;
+            o.textContent = ep.episode_number + ': ' + ep.name; episodeSelect.appendChild(o);
+        });
+        episodeSelect.value = String(t.episode);
+    });
+}
+
 function resolveAndPlay(resumeAt){
+    const parsed = parseTitleAndYear(titleInput.value.trim());
+    // No episode picked: if the title is a TV show, fill in the episode the viewer was last up to
+    // (or the first one) rather than treating the show's name as a movie.
+    if(parsed.title && !episodeSelect.value){
+        showLoading(true); updateDebug('Looking up show...');
+        return resolveShowTarget(parsed.title, parsed.year, seasonSelect.value)
+            .then(function(t){
+                if(!t) return null;
+                return applyShowTarget(t).then(function(){ return t; });
+            })
+            .catch(function(){ return null; })
+            .then(function(t){
+                if(t && (resumeAt === undefined || resumeAt === null) && t.time > 1) resumeAt = t.time;
+                return resolveAndPlayInner(resumeAt);
+            });
+    }
+    return resolveAndPlayInner(resumeAt);
+}
+
+function resolveAndPlayInner(resumeAt){
     // Resolves whatever is currently in the title/season/episode fields,
     // starts it playing, and returns a Promise of the resolved m3u8 URL (or
     // null on failure). Used by the Load & Play button, the Download
@@ -2644,6 +2814,7 @@ function resolveAndPlay(resumeAt){
         if(!m3u8){ updateDebug('No video found'); alert('No video found'); return null; }
         updateDebug(fromCache ? 'Using preloaded stream...' : 'Video URL captured. Loading HLS...');
         currentM3u8Url=m3u8;
+        progressReady=false; // until this episode's media loads, video.currentTime still belongs to the previous one
         loadedQueryKey=queryKey;
         loadedTmdbId=selectedTmdbId||null;
         loadedSeasonNum=season?parseInt(season,10):null;
@@ -2667,6 +2838,8 @@ function resolveAndPlay(resumeAt){
             // remember this link for future quick-reattach recovery.
             saveStreamCache(m3u8, currentTitle, loadedQueryKey);
             maybeLookupIntro();
+            // Record this episode as the one the viewer is up to (a quit right now still resumes here)
+            writeProgress(resumeAt || 0, 0);
         }, function onFail(){
             // This exact link never played. Make sure nothing downstream
             // (this tab's recovery paths, or a future load of the same
