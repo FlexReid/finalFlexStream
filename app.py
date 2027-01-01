@@ -14,6 +14,8 @@ import threading
 import tempfile
 import shutil
 import traceback
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 
 app = Flask(__name__)
@@ -849,10 +851,225 @@ def fetch_bytes_retry(url, max_retries=6, base_delay=1.5, headers=None):
         raise last_exc
     raise RuntimeError(f"fetch_bytes_retry: exhausted retries for {url}")
 
-def rewrite_playlist(original_playlist_url: str, playlist_text: str):
+# ─────────────────────────────────────────────────────────────────────────────
+# Stereo channel swap (left <-> right)
+#
+# This has to happen in the stream itself, on the server: when a video is
+# AirPlayed the Apple TV pulls the HLS stream straight from this proxy and
+# plays it on its own, so nothing done to the audio in the browser (Web Audio
+# etc.) would ever reach it. So when swap=1 is requested, every segment is
+# remuxed with the video copied untouched and the audio decoded, swapped and
+# re-encoded as AAC.
+#
+# Re-encoding each segment on its own would leave an audible tick at every
+# segment boundary: AAC frames overlap, so a fresh encoder starts with a silent
+# "priming" frame that lands on top of the previous segment's last frame. To
+# avoid that, a segment's audio is encoded together with the segment before and
+# after it, and only the frames that belong to *this* segment are kept. Those
+# frames sit on exactly the same frame grid as the original audio, so back to
+# back the segments are indistinguishable from one continuous encode.
+# ─────────────────────────────────────────────────────────────────────────────
+STEREO_SWAP_FILTER = "aformat=channel_layouts=stereo,pan=stereo|c0=c1|c1=c0"
+STEREO_SWAP_TIMEOUT = 60
+
+def stereo_swap_available() -> bool:
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+_audio_probe_cache = OrderedDict()   # (len, hash) of a segment's bytes -> probe result (or None)
+_audio_probe_lock = threading.Lock()
+
+def _probe_first_audio(ts_bytes: bytes):
+    """First audio stream's codec/profile/sample rate/start time/packet count
+    for a chunk of MPEG-TS, or None if it has no (readable) audio."""
+    key = (len(ts_bytes), hash(ts_bytes))
+    with _audio_probe_lock:
+        if key in _audio_probe_cache:
+            return _audio_probe_cache[key]
+    info = None
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-count_packets",
+             "-show_entries", "stream=codec_name,profile,sample_rate,start_time,nb_read_packets",
+             "-of", "json", "pipe:0"],
+            input=ts_bytes, capture_output=True, timeout=30
+        )
+        s = json.loads(r.stdout or b"{}").get("streams", [])[0]
+        info = {
+            "codec": s.get("codec_name"), "profile": s.get("profile"),
+            "rate": int(s["sample_rate"]), "start": float(s["start_time"]),
+            "packets": int(s["nb_read_packets"]),
+        }
+    except Exception:
+        info = None
+    with _audio_probe_lock:
+        _audio_probe_cache[key] = info
+        while len(_audio_probe_cache) > 32:
+            _audio_probe_cache.popitem(last=False)
+    return info
+
+def _split_adts_frames(data: bytes):
+    frames, pos, n = [], 0, len(data)
+    while pos + 7 <= n:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xF0) != 0xF0:
+            pos += 1
+            continue
+        flen = ((data[pos + 3] & 0x03) << 11) | (data[pos + 4] << 3) | (data[pos + 5] >> 5)
+        if flen < 7 or pos + flen > n:
+            break
+        frames.append(data[pos:pos + flen])
+        pos += flen
+    return frames
+
+def _swap_stereo_independent(ts_bytes: bytes):
+    """Fallback for audio the seamless method can't handle (anything other than
+    plain AAC-LC, e.g. AC-3): just re-encode this segment on its own. Works,
+    but can leave a faint tick at segment boundaries."""
+    r = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+         "-map", "0:v?", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+         "-af", STEREO_SWAP_FILTER,
+         "-copyts", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"],
+        input=ts_bytes, capture_output=True, timeout=STEREO_SWAP_TIMEOUT
+    )
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+def swap_stereo_ts_segment(cur: bytes, prev=None, nxt=None):
+    """Returns `cur` (an MPEG-TS HLS segment) with its left/right audio channels
+    swapped, or None if that isn't possible (no audio / ffmpeg failure) so the
+    caller can serve the segment unchanged. `prev`/`nxt` are the neighbouring
+    segments of the same rendition, used as encoding context (see above)."""
+    info = _probe_first_audio(cur)
+    if not info or not info["packets"] or not info["rate"]:
+        return None
+    if info["codec"] != "aac" or info["profile"] != "LC":
+        return _swap_stereo_independent(cur)
+
+    frame_dur = 1024.0 / info["rate"]
+    pinfo = _probe_first_audio(prev) if prev else None
+    ninfo = _probe_first_audio(nxt) if nxt else None
+    # A neighbour only counts if its audio continues exactly where this
+    # segment's audio starts/ends (same rate, no gap or splice in between).
+    if pinfo and (pinfo["codec"] != "aac" or pinfo["rate"] != info["rate"]
+                  or abs(pinfo["start"] + pinfo["packets"] * frame_dur - info["start"]) > 0.003):
+        pinfo = None
+    if ninfo and (ninfo["codec"] != "aac" or ninfo["rate"] != info["rate"]
+                  or abs(info["start"] + info["packets"] * frame_dur - ninfo["start"]) > 0.003):
+        ninfo = None
+    n_prev = pinfo["packets"] if pinfo else 0
+
+    # 1) decode prev+cur+next, swap, encode as one continuous AAC stream
+    stream = (prev if pinfo else b"") + cur + (nxt if ninfo else b"")
+    r = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+         "-map", "0:a:0", "-vn", "-af", STEREO_SWAP_FILTER,
+         "-c:a", "aac", "-b:a", "192k", "-f", "adts", "pipe:1"],
+        input=stream, capture_output=True, timeout=STEREO_SWAP_TIMEOUT
+    )
+    frames = _split_adts_frames(r.stdout)
+    # Encoded frame p decodes to the audio at (p - 1) frames past the start of
+    # the input (frame 0 is the encoder's silent priming frame). So this
+    # segment's own frames are the ones numbered n_prev+1 .. n_prev+n_cur.
+    first = n_prev + 1 if pinfo else 0                  # no previous segment: keep the priming frame too
+    last = n_prev + info["packets"] if ninfo else len(frames) - 1
+    if r.returncode != 0 or len(frames) < last + 1 or first > last:
+        return None
+    first_pts = info["start"] + (first - n_prev - 1) * frame_dur
+    if first_pts < 0:                                   # can't start before time zero
+        first += 1
+        first_pts += frame_dur
+
+    # 2) mux those frames back with this segment's original, untouched video
+    fd, aac_path = tempfile.mkstemp(suffix=".aac")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(frames[first:last + 1]))
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             "-itsoffset", f"{first_pts:.6f}", "-f", "aac", "-i", aac_path, "-i", "pipe:0",
+             "-map", "1:v?", "-map", "0:a:0", "-c", "copy",
+             "-copyts", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"],
+            input=cur, capture_output=True, timeout=STEREO_SWAP_TIMEOUT
+        )
+    finally:
+        try:
+            os.remove(aac_path)
+        except OSError:
+            pass
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+# Raw (unswapped) segments seen recently — a segment is also the "previous"/"next"
+# context for its neighbours, so this avoids fetching each one three times — plus
+# the finished swapped result, so a player's repeated/Range requests for the same
+# segment don't each trigger another transcode.
+_raw_seg_cache = OrderedDict()
+_swapped_seg_cache = OrderedDict()
+_seg_cache_lock = threading.Lock()
+_swap_pool = ThreadPoolExecutor(max_workers=8)
+
+def _seg_cache_put(cache, key, value, limit):
+    with _seg_cache_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+def _seg_cache_get(cache, key):
+    with _seg_cache_lock:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+def _get_raw_segment(url: str):
+    """Fetches a neighbouring segment the same way /segment would (None on failure)."""
+    cached = _seg_cache_get(_raw_seg_cache, url)
+    if cached is not None:
+        return cached
+    try:
+        data = fetch_bytes_with_fallback(url, max_retries_per_variant=1, base_delay=0.3)
+        data = extract_ts_packets(data) or data
+    except Exception as e:
+        debug(f"[stereo swap] could not fetch neighbouring segment {url}: {e}")
+        return None
+    if data:
+        _seg_cache_put(_raw_seg_cache, url, data, 8)
+    return data or None
+
+def _future_bytes(fut):
+    if fut is None:
+        return None
+    try:
+        return fut.result(timeout=30)
+    except Exception:
+        return None
+
+def apply_stereo_swap(url: str, cur_bytes: bytes, prev_fut=None, next_fut=None) -> bytes:
+    """Swapped version of a segment; falls back to the untouched segment (so
+    playback never breaks) if the swap can't be done."""
+    cached = _seg_cache_get(_swapped_seg_cache, url)
+    if cached is not None:
+        return cached
+    _seg_cache_put(_raw_seg_cache, url, cur_bytes, 8)
+    try:
+        swapped = swap_stereo_ts_segment(cur_bytes, _future_bytes(prev_fut), _future_bytes(next_fut))
+    except Exception as e:
+        debug(f"[stereo swap] error for {url}: {e}")
+        swapped = None
+    if not swapped:
+        debug(f"[stereo swap] could not swap {url} — serving the original audio")
+        return cur_bytes
+    _seg_cache_put(_swapped_seg_cache, url, swapped, 6)
+    return swapped
+
+@app.route("/stereo_swap_available")
+def stereo_swap_available_route():
+    return jsonify({"available": stereo_swap_available()})
+
+def rewrite_playlist(original_playlist_url: str, playlist_text: str, swap: bool = False):
     lines = playlist_text.splitlines()
     new_lines = []
     seq = 0
+    segment_slots = []  # (index into new_lines, absolute URL) of every media segment, for swap mode
     expect_playlist = False  # True right after an #EXT-X-STREAM-INF tag: the next URI is a variant playlist
     master_token = parse_qs(urlparse(original_playlist_url).query).get("token", [None])[0]
     for line in lines:
@@ -871,11 +1088,24 @@ def rewrite_playlist(original_playlist_url: str, playlist_text: str):
                 abs_url = urlunparse(parts._replace(query=urlencode(qs, doseq=True)))
         if expect_playlist or ".m3u8" in abs_url:
             proxied = f"/proxy_playlist?url={quote_plus(abs_url)}"
+            if swap:
+                proxied += "&swap=1"
         else:
             proxied = f"/segment?u={quote_plus(abs_url)}&i={seq}"
+            segment_slots.append((len(new_lines), abs_url))
             seq += 1
         expect_playlist = False
         new_lines.append(proxied)
+    if swap:
+        # Each segment also gets its neighbours' URLs: the swap re-encodes audio
+        # with them as context so there is no click at segment boundaries.
+        for k, (line_idx, _) in enumerate(segment_slots):
+            extra = "&swap=1"
+            if k > 0:
+                extra += f"&p={quote_plus(segment_slots[k - 1][1])}"
+            if k + 1 < len(segment_slots):
+                extra += f"&n={quote_plus(segment_slots[k + 1][1])}"
+            new_lines[line_idx] += extra
     return "\n".join(new_lines)
 
 @app.after_request
@@ -889,13 +1119,15 @@ def proxy_playlist():
     url = request.args.get("url")
     if not url:
         return "Missing url param", 400
+    swap = request.args.get("swap") == "1"
     master_body = get_master_body(url)
     if master_body:
         # The master playlist exactly as the browser received it from the first
         # /pl/ response; only the variant playlists it lists get fetched upstream.
-        return Response(rewrite_playlist(url, master_body), mimetype="application/vnd.apple.mpegurl")
+        return Response(rewrite_playlist(url, master_body, swap), mimetype="application/vnd.apple.mpegurl")
     now = time.time()
-    cached = _playlist_cache.get(url)
+    cache_key = url + ("#swap" if swap else "")   # the rewritten text differs when swapping
+    cached = _playlist_cache.get(cache_key)
     if cached and now - cached['ts'] < CACHE_TTL:
         return Response(cached['data'], mimetype="application/vnd.apple.mpegurl")
     try:
@@ -924,8 +1156,8 @@ def proxy_playlist():
         # error+retry handling do the right thing instead.
         debug(f"[proxy_playlist] Upstream did not return a valid playlist for {url}")
         return "Upstream did not return a valid playlist", 502
-    rewritten = rewrite_playlist(url, pl_text)
-    _playlist_cache[url] = {'data': rewritten, 'ts': now}
+    rewritten = rewrite_playlist(url, pl_text, swap)
+    _playlist_cache[cache_key] = {'data': rewritten, 'ts': now}
     return Response(rewritten, mimetype="application/vnd.apple.mpegurl")
 
 @app.route("/segment")
@@ -934,6 +1166,16 @@ def segment():
     if not u:
         return "Missing u param", 400
     url = unquote_plus(u)
+    swap = request.args.get("swap") == "1" and stereo_swap_available()
+    prev_fut = next_fut = None
+    if swap:
+        # Neighbouring segments (encoding context for the swap) are fetched in
+        # parallel with this one rather than one after another.
+        p_url, n_url = request.args.get("p"), request.args.get("n")
+        if p_url:
+            prev_fut = _swap_pool.submit(_get_raw_segment, unquote_plus(p_url))
+        if n_url:
+            next_fut = _swap_pool.submit(_get_raw_segment, unquote_plus(n_url))
     try:
         # Fail fast per attempt (short single retry) rather than a slow
         # backoff — native players (AVPlayer etc.) already retry a failed
@@ -963,6 +1205,9 @@ def segment():
         remote_bytes = extracted
     elif remote_bytes:
         debug(f"[segment] extract_ts_packets found no TS sync pattern in {len(remote_bytes)} bytes from {url} — passing raw bytes through instead of discarding them")
+
+    if swap and remote_bytes:
+        remote_bytes = apply_stereo_swap(url, remote_bytes, prev_fut, next_fut)
 
     total_len = len(remote_bytes)
 
@@ -2011,6 +2256,13 @@ button:active { transform: translateY(0); }
 }
 .autocomplete-dropdown li { cursor: pointer; padding: 7px 10px; border-radius: 6px; font-size: 0.9rem; transition: background-color 0.1s ease; }
 .autocomplete-dropdown li:hover { background: rgba(0,229,229,0.12); }
+/* The version text doubles as a hidden switch (swap L/R audio). Padding with an
+   equal negative margin enlarges the tap target without moving anything. */
+#versionTag {
+  display: inline-block; padding: 8px 12px; margin: -8px -12px; cursor: default;
+  user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
 footer { margin-top: auto; padding-top: 24px; text-align: center; padding: 24px 10px 10px; font-size: 0.82rem; color: var(--text-faint); }
 @media (max-width: 768px) {
   #controls { flex-direction: column; align-items: stretch; gap: 10px; }
@@ -2088,7 +2340,7 @@ footer { margin-top: auto; padding-top: 24px; text-align: center; padding: 24px 
 </select>
 <div id="downloads-panel"></div>
 <div id="debug-overlay"></div>
-<footer>v2.0</footer>
+<footer><span id="versionTag">v2.0</span></footer>
 <script>
 const video        = document.getElementById('video');
 const loading      = document.getElementById('loading');
@@ -2106,6 +2358,9 @@ const videoContainer = document.getElementById('video-container');
 const customFullscreenBtn = document.getElementById('customFullscreenBtn');
 let hlsInstance    = null;
 let usingNativeHls = false; // true when this browser plays HLS natively (required for real AirPlay)
+const SWAP_STEREO_KEY = 'flexstream_swap_stereo';
+let swapStereo = false;     // swap left/right audio channels (done server-side, so it also applies over AirPlay)
+try { swapStereo = localStorage.getItem(SWAP_STEREO_KEY) === '1'; } catch(e) {}
 let currentLevels  = null;  // hls.js levels array from the last MANIFEST_PARSED, used to resolve download quality
 let selectedTmdbId = null;
 let currentM3u8Url = null;
@@ -2562,7 +2817,7 @@ function clearStreamCache(){
 // failure exactly like a real 'error' event would.
 const LOAD_TIMEOUT_MS = 20000;
 function attachStream(m3u8, resumeAt, onReady, onFail){
-    const proxied='/proxy_playlist?url='+encodeURIComponent(m3u8);
+    const proxied='/proxy_playlist?url='+encodeURIComponent(m3u8)+(swapStereo?'&swap=1':'');
     let readyFired=false;
     let failFired=false;
     function fail(){
@@ -2611,7 +2866,7 @@ function attachStream(m3u8, resumeAt, onReady, onFail){
         });
         hlsInstance.on(Hls.Events.LEVEL_SWITCHED,(event,data)=>{
             const lvl=hlsInstance.levels[data.level];
-            if(lvl) updateDebug('Playing: '+levelLabel(lvl)+(qualitySelect.value==='-1'?' (auto)':''));
+            if(lvl) updateDebug('Playing: '+levelLabel(lvl)+(qualitySelect.value==='-1'?' (auto)':'')+(swapStereo?' · L/R swapped':''));
         });
         hlsInstance.on(Hls.Events.ERROR,(e,data)=>{
             console.error('Hls.js error:', data);
@@ -3147,6 +3402,74 @@ downloadBtn.addEventListener('click', function(){
 // Reconnect to any downloads that were started before this page load (e.g.
 // the tab was closed or backgrounded while the server kept working).
 getActiveJobs().forEach(function(j){ trackJob(j.job_id, j.title); });
+
+// ── Swap L/R audio ───────────────────────────────────────────────────────
+// The swap happens on the server (every segment is remuxed with the channels
+// exchanged), which is what lets it work over AirPlay: the Apple TV pulls the
+// stream from this server directly, so browser-side audio tricks never reach it.
+// Toggling mid-playback re-attaches the same stream at the current position.
+const versionTag = document.getElementById('versionTag');
+let stereoSwapAvailable = true;
+
+fetch('/stereo_swap_available').then(function(r){ return r.json(); }).then(function(d){
+    if (d && d.available === false) { stereoSwapAvailable = false; swapStereo = false; }
+}).catch(function(){});
+
+let stereoReloadToken = 0;          // bumped per toggle; a superseded reload's callbacks are ignored
+let stereoReloadActive = false;     // a reload started by the toggle is still loading
+let stereoReloadResumeTime = 0;
+let stereoReloadWasPaused = false;
+function reloadForStereoSwap(attempt){
+    attempt = attempt || 0;
+    // Nothing loaded yet: the new setting simply applies to the next load.
+    if (!currentM3u8Url) return;
+    if (recoveryInProgress && !stereoReloadActive) {
+        // A normal stream recovery is mid-flight; let it finish, then apply the change.
+        if (attempt < 30) setTimeout(function(){ reloadForStereoSwap(attempt + 1); }, 1000);
+        return;
+    }
+    // Toggled again while a previous reload is still loading: that one is
+    // superseded, but keep the position / paused state it captured.
+    if (!stereoReloadActive) {
+        stereoReloadResumeTime = video.currentTime || lastKnownTime;
+        stereoReloadWasPaused = video.paused;
+    }
+    const token = ++stereoReloadToken;
+    stereoReloadActive = true;
+    recoveryInProgress = true; // keeps the stall watchdog / tab-resume recovery from racing this reload
+    updateDebug(swapStereo ? 'Swapping left/right audio...' : 'Restoring original audio channels...');
+    showLoading(true);
+    attachStream(currentM3u8Url, stereoReloadResumeTime, function onReady(){
+        if (token !== stereoReloadToken) return;
+        stereoReloadActive = false;
+        recoveryInProgress = false;
+        showLoading(false);
+        if (stereoReloadWasPaused) video.pause();
+        updateDebug(swapStereo ? 'Left/right audio swapped' : 'Original audio channels');
+    }, function onFail(){
+        if (token !== stereoReloadToken) return;
+        stereoReloadActive = false;
+        recoveryInProgress = false;
+        showLoading(false);
+        reresolveAndResume(); // the link itself probably expired: fall back to the normal full recovery
+    });
+}
+
+// Tapping the version text at the bottom applies / undoes the swap. The result is
+// reported in the debug line under the player (there is no other visible control).
+versionTag.addEventListener('click', function(){
+    if (!stereoSwapAvailable) {
+        updateDebug('Swapping left/right audio needs ffmpeg and ffprobe on the server');
+        return;
+    }
+    swapStereo = !swapStereo;
+    try { localStorage.setItem(SWAP_STEREO_KEY, swapStereo ? '1' : '0'); } catch(e) {}
+    if (!currentM3u8Url) {
+        updateDebug(swapStereo ? 'Left/right audio will be swapped' : 'Original audio channels will be used');
+        return;
+    }
+    reloadForStereoSwap();
+});
 </script>
 </body>
 </html>
